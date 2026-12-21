@@ -1059,6 +1059,14 @@ def unified_attention(
     if _is_fp4pt_v(params.v_cache_dtype):
         _check_fp4pt(params, backend)
 
+    if (
+        backend == "gluon"
+        and DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
+        and not epilogue
+        and _use_page1_gqa6(params)
+    ):
+        return _unified_attention_page1_gfx1250(params)
+
     if deterministic:
         use_2d = _deterministic_use_2d(params, backend)
     else:
@@ -1321,15 +1329,6 @@ def is_2d_gluon_available(params: _UAParams, backend: str):
     # arch-specific gates
     use_gluon_arch = False
     if DEVICE_ARCH in ("gfx1250", "gfx1250-strict"):
-        # The 2D TDM Q tile packs each GQA group into its columns.
-        # Plain BF16 GQA such as 12:2 gives a non-power-of-two width.
-        if (
-            not params.shuffled_kv_cache
-            and params.q_dtype == torch.bfloat16
-            and triton.next_power_of_2(params.num_queries_per_kv)
-            != params.num_queries_per_kv
-        ):
-            return False
         use_gluon_arch = _gfx1250_2d_gluon_supported(
             q_dtype=params.q_dtype,
             kv_cache_dtype=params.kv_cache_dtype,
@@ -1381,10 +1380,6 @@ def is_reduce_gluon_available(params: _UAParams, NUM_SEGMENTS, backend: str):
             _reduce_segments_kernel_gfx1250 is not None
             and params.all_decode
             and NUM_SEGMENTS <= _GLUON_REDUCE_MAX_SEGMENTS
-            # The TDM block is [H, S, D_PAD]. Only D is padded; use the
-            # existing Triton reduce for non-power-of-two H or S.
-            and triton.next_power_of_2(params.num_query_heads) == params.num_query_heads
-            and triton.next_power_of_2(NUM_SEGMENTS) == NUM_SEGMENTS
             and head_size_padded % 32 == 0
             and params.num_query_heads % gluon_num_warps == 0
             and params.head_size_v == params.head_size
@@ -1676,6 +1671,123 @@ _reduce_segments_{arch}(
 ): ...
 ```
 """
+
+
+def _use_page1_gqa6(p: _UAParams) -> bool:
+    return (
+        not p.shuffled_kv_cache
+        and p.block_size == 1
+        and p.num_query_heads == 6 * p.num_kv_heads
+        and p.head_size == p.head_size_v == 128
+        and p.q_dtype
+        == p.kv_cache_dtype
+        == p.v_cache_dtype
+        == p.out.dtype
+        == torch.bfloat16
+        and p.q.stride()[1:] == p.out.stride()[1:] == (128, 1)
+        and p.k.is_contiguous()
+        and p.v.is_contiguous()
+        and p.k.shape == p.v.shape
+        and p.block_table.stride(1) == 1
+        and p.seqused_k.is_contiguous()
+        and (p.all_decode or p.cu_seqlens_q.is_contiguous())
+        and not p.skip_reduce
+        and not p.spec_decode
+        and not p.softcap
+        and not p.use_qq_bias
+        and not p.use_alibi_slopes
+        and p.sliding_window <= 0
+        and p.sinks is None
+        and p.q_descale is None
+        and p.k_descale is None
+        and p.v_descale is None
+        and p.output_scale is None
+    )
+
+
+def _unified_attention_page1_gfx1250(p: _UAParams):
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_page1 import (
+        attention_page1,
+        pack_gqa6_kv,
+        prefill_gqa6_gfx1250,
+        use_gqa6_pack,
+    )
+
+    # Fixed grid for graph capture: the kernel partitions the live KV length on replay.
+    m, n = 16, 32
+    if not p.num_tokens:
+        return p.out
+    splits = 1
+    if p.all_decode:
+        blocks = p.num_tokens
+        splits = min(
+            128,
+            triton.next_power_of_2(
+                triton.cdiv(p.target_num_prgms, blocks * p.num_kv_heads)
+            ),
+        )
+    else:
+        # Use the table width, not a host length that can go stale on replay.
+        table = p.block_table[: p.num_seqs]
+        if (
+            use_gqa6_pack(p.num_tokens, p.num_seqs, table.numel(), p.num_kv_heads)
+            and p.cu_seqlens_q.dtype == torch.int32
+            and p.cu_seqlens_q.numel() == p.num_seqs + 1
+            and table.size(0) == p.num_seqs
+        ):
+            k, v = pack_gqa6_kv(p.k, p.v, table, p.seqused_k)
+            return prefill_gqa6_gfx1250(
+                p.q,
+                k,
+                v,
+                p.out,
+                p.cu_seqlens_q,
+                p.seqused_k,
+                p.softmax_scale,
+                pitch=table.size(1),
+            )
+        blocks = p.num_tokens // (m // 8) + p.num_seqs
+    partial, maxima, sums = p.out, None, None
+    if splits > 1:
+        shape = (p.num_tokens, p.num_query_heads, splits)
+        maxima = torch.empty(shape, device=p.q.device, dtype=torch.float32)
+        sums = torch.empty_like(maxima)
+        partial = torch.empty(
+            (*shape, p.head_size), device=p.q.device, dtype=torch.float32
+        )
+
+    attention_page1[(blocks, p.num_kv_heads, splits)](
+        p.q,
+        p.k,
+        p.v,
+        partial,
+        maxima,
+        sums,
+        p.cu_seqlens_q,
+        p.seqused_k,
+        p.block_table,
+        p.num_seqs,
+        p.num_blocks,
+        p.q.stride(0),
+        p.block_table.stride(0),
+        p.out.stride(0),
+        p.softmax_scale * 1.4426950408889634,
+        p.num_kv_heads,
+        splits,
+        p.all_decode,
+        m,
+        n,
+        num_warps=1,
+        num_stages=1,
+    )
+    if splits > 1:
+        if is_reduce_gluon_available(p, splits, "gluon"):
+            _reduce_segments_gfx1250(p, partial, maxima, sums, splits, n)
+        else:
+            _reduce_segments_split_rebalance_gfx1250(
+                p, partial, maxima, sums, splits, n
+            )
+    return p.out
 
 
 def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
@@ -1996,7 +2108,11 @@ def _reduce_segments_gfx1250(
     gluon_num_warps = 8 if params.num_query_heads % 8 == 0 else 4
     config = get_unified_attention_config("reduce", params, backend="gluon")
 
-    _reduce_segments_kernel_gfx1250[(params.num_tokens,)](
+    # The lowest set bit is the largest power of two that divides the head
+    # count. For 12 heads, launch three 4-head tiles without padding scratch.
+    heads = params.num_query_heads
+    tile_h = heads & -heads
+    _reduce_segments_kernel_gfx1250[(params.num_tokens, heads // tile_h)](
         output_ptr=params.out,
         segm_output_ptr=segm_output,
         segm_max_ptr=segm_max,
@@ -2007,8 +2123,9 @@ def _reduce_segments_gfx1250(
         segm_tiles_ptr=segm_tiles,
         output_stride_0=params.out.stride(0),
         output_stride_1=params.out.stride(1),
-        H=params.num_query_heads,
+        H=tile_h,
         S=NUM_SEGMENTS,
+        TILE_S=triton.next_power_of_2(NUM_SEGMENTS),
         D=params.head_size,
         D_PAD=head_size_padded,
         TILE_SIZE=TILE_SIZE,
