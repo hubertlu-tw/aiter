@@ -168,19 +168,26 @@ def test_gqa6_pack_limits():
     assert use_gqa6_pack(8192, 8, 65536, 2)
     assert use_gqa6_pack(897, 1, 16385, 2)
     assert use_gqa6_pack(8192, 8, 131072, 2)
-    assert not use_gqa6_pack(8192, 8, 131073, 2)
+    assert use_gqa6_pack(8192, 8, 131073, 2)
     assert not use_gqa6_pack(511, 8, 4096, 2)
-    assert not use_gqa6_pack(256, 1, 16385, 2)
+    assert use_gqa6_pack(256, 1, 16385, 2)
+    assert not use_gqa6_pack(256, 1, 32769, 2)
     assert not use_gqa6_pack(8192, 8, 65536, 4)
 
 
-@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize(
+    "flat,limit",
+    [(False, 131072), (True, 131072), (False, 4102), (True, 4102), (True, 6050)],
+)
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_gqa6_prefix_replay(flat, dtype):
-    from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_page1 import (
-        pack_gqa6_kv,
-        prefill_gqa6_gfx1250,
+def test_gqa6_prefix_replay(monkeypatch, flat, limit, dtype):
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention import (
+        unified_attention_page1 as kernels,
     )
+
+    # The smaller limits force slot reuse. The 6050-row case also
+    # reserves a larger context than the longest live sequence.
+    monkeypatch.setattr(kernels, "_PACK_ROW_LIMIT", limit)
 
     torch.manual_seed(31051)
     kw = {"device": "cuda", "dtype": torch.bfloat16}
@@ -198,8 +205,17 @@ def test_gqa6_prefix_replay(flat, dtype):
 
     def run():
         if flat:
-            a, b = pack_gqa6_kv(k, v, ids, offsets)
-            prefill_gqa6_gfx1250(q, a, b, out, cu, offsets, 128**-0.5)
+            kernels.paged_prefill_gqa6(
+                q,
+                k,
+                v,
+                out,
+                cu,
+                offsets,
+                ids,
+                128**-0.5,
+                2900 if limit == 6050 else pitch,
+            )
         else:
             ua.unified_attention(
                 q=q,

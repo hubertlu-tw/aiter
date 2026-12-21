@@ -1708,8 +1708,7 @@ def _use_page1_gqa6(p: _UAParams) -> bool:
 def _unified_attention_page1_gfx1250(p: _UAParams):
     from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_page1 import (
         attention_page1,
-        pack_gqa6_kv,
-        prefill_gqa6_gfx1250,
+        paged_prefill_gqa6,
         use_gqa6_pack,
     )
 
@@ -1735,17 +1734,19 @@ def _unified_attention_page1_gfx1250(p: _UAParams):
             and p.cu_seqlens_q.numel() == p.num_seqs + 1
             and table.size(0) == p.num_seqs
         ):
-            k, v = pack_gqa6_kv(p.k, p.v, table, p.seqused_k)
-            return prefill_gqa6_gfx1250(
+            result = paged_prefill_gqa6(
                 p.q,
-                k,
-                v,
+                p.k,
+                p.v,
                 p.out,
                 p.cu_seqlens_q,
                 p.seqused_k,
+                table,
                 p.softmax_scale,
-                pitch=table.size(1),
+                table.size(1),
             )
+            if result is not None:
+                return result
         blocks = p.num_tokens // (m // 8) + p.num_seqs
     partial, maxima, sums = p.out, None, None
     if splits > 1:

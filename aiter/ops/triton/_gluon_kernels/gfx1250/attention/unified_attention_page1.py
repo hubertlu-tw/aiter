@@ -162,26 +162,39 @@ _PACK_ROW_LIMIT = 128 * 1024
 
 def use_gqa6_pack(tokens, sequences, rows, kv_heads):
     # Amortize the copy over enough queries, even with a padded page table.
-    return (
-        kv_heads == 2
-        and tokens >= max(128, 64 * sequences)
-        and tokens <= rows <= min(64 * tokens, _PACK_ROW_LIMIT)
-    )
+    return kv_heads == 2 and tokens >= 64 * sequences and tokens <= rows <= 128 * tokens
 
 
 @gluon.jit
-def _pack_page1(K, V, Ids, Lengths, KO, VO, stride, pitch, batch, FLAT: gl.constexpr):
+def _pack_page1(
+    K,
+    V,
+    Ids,
+    Lengths,
+    KO,
+    VO,
+    stride_or_start,
+    pitch,
+    batch,
+    FLAT: gl.constexpr,
+    SLOTS: gl.constexpr,
+):
     # Read live lengths on replay. Padded table entries need not be valid IDs.
     L: gl.constexpr = gl.BlockedLayout([1, 8], [1, 32], [4, 1], [1, 0])
     rows = gl.program_id(0) * 4 + gl.arange(0, 4, layout=gl.SliceLayout(1, L))
     col = gl.arange(0, 256, layout=gl.SliceLayout(0, L))
     seq = gl.program_id(1)
-    if FLAT:
-        length = gl.load(Lengths + batch)
+    if FLAT and SLOTS:
+        base = gl.load(Lengths + seq)
+        length = gl.load(Lengths + seq + 1) - base
+    elif FLAT:
+        base = 0
+        length = gl.load(Lengths + batch) - stride_or_start
     else:
+        base = seq.to(gl.int64) * stride_or_start
         length = gl.load(Lengths + seq)
     valid = (rows < length) & (rows < pitch)
-    page = gl.load(Ids + seq.to(gl.int64) * stride + rows, mask=valid, other=0)
+    page = gl.load(Ids + base + rows, mask=valid, other=0)
     src = page.to(gl.int64)[:, None] * 256 + col[None, :]
     dst = (seq * pitch + rows[:, None]) * 256 + col[None, :]
     k = gl.load(K + src)
@@ -203,9 +216,101 @@ def pack_gqa6_kv(k, v, ids, lengths):
     vo = torch.empty_like(ko)
     pitch = ids.size(-1)
     _pack_page1[((pitch + 3) // 4, 1 if flat else batch)](
-        k, v, ids, lengths, ko, vo, ids.stride(0), pitch, batch, flat, num_warps=4
+        k,
+        v,
+        ids,
+        lengths,
+        ko,
+        vo,
+        0 if flat else ids.stride(0),
+        pitch,
+        batch,
+        flat,
+        False,
+        num_warps=4,
     )
     return ko, vo
+
+
+def paged_prefill_gqa6(q, k, v, out, cu_q, lengths, ids, scale, max_kv):
+    """Reuse the same pair of KV buffers across sequence groups on this stream."""
+    flat = ids.ndim == 1
+    if ids.numel() <= _PACK_ROW_LIMIT:
+        ko, vo = pack_gqa6_kv(k, v, ids, lengths)
+        return prefill_gqa6_gfx1250(
+            q, ko, vo, out, cu_q, lengths, scale, pitch=None if flat else ids.size(1)
+        )
+
+    # Use a static upper bound: the longest live request can change on replay.
+    pitch = max_kv if flat else ids.size(1)
+    if not pitch or pitch > _PACK_ROW_LIMIT:
+        return None
+    sequences = cu_q.numel() - 1
+    capacity = _PACK_ROW_LIMIT // pitch
+    groups = (sequences + capacity - 1) // capacity
+
+    # A window owns sequences that start in its first `step` rows.
+    # The extra `pitch` rows hold the tail of the last such sequence.
+    if flat and pitch < _PACK_ROW_LIMIT:
+        width = _PACK_ROW_LIMIT - pitch
+        windows = (ids.numel() + width - 1) // width
+        if windows < groups:
+            step = (ids.numel() + windows - 1) // windows
+            ko = k.new_empty((step + pitch, 2, 128))
+            vo = torch.empty_like(ko)
+            for start in range(0, ids.numel(), step):
+                count = min(step + pitch, ids.numel() - start)
+                _pack_page1[((count + 3) // 4, 1)](
+                    k,
+                    v,
+                    ids[start:],
+                    lengths,
+                    ko,
+                    vo,
+                    start,
+                    count,
+                    sequences,
+                    True,
+                    False,
+                    num_warps=4,
+                )
+                prefill_gqa6_gfx1250(
+                    q, ko, vo, out, cu_q, lengths, scale, slots=(start, step, 0)
+                )
+            return out
+
+    # Balance the groups so the last pass does not run nearly empty.
+    group = (sequences + groups - 1) // groups
+    ko = k.new_empty((group * pitch, 2, 128))
+    vo = torch.empty_like(ko)
+    for start in range(0, sequences, group):
+        size = min(group, sequences - start)
+        _pack_page1[((pitch + 3) // 4, size)](
+            k,
+            v,
+            ids if flat else ids[start:],
+            lengths[start:],
+            ko,
+            vo,
+            ids.stride(0),
+            pitch,
+            size,
+            flat,
+            True,
+            num_warps=4,
+        )
+        prefill_gqa6_gfx1250(
+            q,
+            ko,
+            vo,
+            out,
+            cu_q,
+            lengths,
+            scale,
+            pitch=None if flat else pitch,
+            slots=(start, size, pitch),
+        )
+    return out
 
 
 @gluon.jit
@@ -217,6 +322,9 @@ def prefill_page1(
     QStarts,
     KStarts,
     pitch,
+    slot_start,
+    slot_count,
+    slot_pitch,
     sequences,
     qs,
     ks,
@@ -244,6 +352,12 @@ def prefill_page1(
     else:
         first = seq * pitch
         n = gl.load(KStarts + seq).to(gl.int32)
+    if gl.constexpr(slot_pitch is not None):
+        # A zero pitch selects row windows instead of per-sequence slots.
+        index = gl.where(slot_pitch == 0, first, seq) - slot_start
+        if (index < 0) | (index >= slot_count):
+            return
+        first = index * gl.maximum(slot_pitch, 1)
     end = gl.minimum(n, n - length + offset + M)
     tiles = (end + N - 1) // N
     MMA: gl.constexpr = gl.amd.AMDWMMALayout(
@@ -319,7 +433,7 @@ def prefill_page1(
     )
 
 
-def prefill_gqa6_gfx1250(q, k, v, out, cu_q, cu_k, scale, *, pitch=None):
+def prefill_gqa6_gfx1250(q, k, v, out, cu_q, cu_k, scale, *, pitch=None, slots=None):
     """Causal BF16 THD prefill, D128, with packed int32 query and KV offsets.
 
     Token strides may differ (e.g. views of a fused QKV projection). Each KV
@@ -335,11 +449,13 @@ def prefill_gqa6_gfx1250(q, k, v, out, cu_q, cu_k, scale, *, pitch=None):
         assert cu_q.shape == cu_k.shape and cu_k.dtype == torch.int32
     else:
         assert cu_q.numel() == cu_k.numel() + 1
-        assert k.size(0) == cu_k.numel() * pitch
+        assert slots is not None or k.size(0) == cu_k.numel() * pitch
     for t in (q, k, v, out):
         assert t.dtype == torch.bfloat16 and t.stride()[1:] == (dim, 1)
     sequences = cu_q.numel() - 1
     m, n = (16, 32) if tokens < 1024 else (32, 64)
+    if cu_q is not cu_k and tokens < 1024 and k.size(0) >= 2048:
+        n = 64
     prefill_page1[(heads, tokens // m + sequences)](
         q,
         k,
@@ -348,6 +464,7 @@ def prefill_gqa6_gfx1250(q, k, v, out, cu_q, cu_k, scale, *, pitch=None):
         cu_q,
         cu_k,
         pitch,
+        *(slots or (None, None, None)),
         sequences,
         q.stride(0),
         k.stride(0),
