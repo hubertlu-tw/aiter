@@ -1321,6 +1321,15 @@ def is_2d_gluon_available(params: _UAParams, backend: str):
     # arch-specific gates
     use_gluon_arch = False
     if DEVICE_ARCH in ("gfx1250", "gfx1250-strict"):
+        # The 2D TDM Q tile packs each GQA group into its columns.
+        # Plain BF16 GQA such as 12:2 gives a non-power-of-two width.
+        if (
+            not params.shuffled_kv_cache
+            and params.q_dtype == torch.bfloat16
+            and triton.next_power_of_2(params.num_queries_per_kv)
+            != params.num_queries_per_kv
+        ):
+            return False
         use_gluon_arch = _gfx1250_2d_gluon_supported(
             q_dtype=params.q_dtype,
             kv_cache_dtype=params.kv_cache_dtype,
@@ -1372,6 +1381,10 @@ def is_reduce_gluon_available(params: _UAParams, NUM_SEGMENTS, backend: str):
             _reduce_segments_kernel_gfx1250 is not None
             and params.all_decode
             and NUM_SEGMENTS <= _GLUON_REDUCE_MAX_SEGMENTS
+            # The TDM block is [H, S, D_PAD]. Only D is padded; use the
+            # existing Triton reduce for non-power-of-two H or S.
+            and triton.next_power_of_2(params.num_query_heads) == params.num_query_heads
+            and triton.next_power_of_2(NUM_SEGMENTS) == NUM_SEGMENTS
             and head_size_padded % 32 == 0
             and params.num_query_heads % gluon_num_warps == 0
             and params.head_size_v == params.head_size
